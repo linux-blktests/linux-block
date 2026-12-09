@@ -208,7 +208,8 @@ void blk_mq_freeze_queue_nomemsave(struct request_queue *q)
 }
 EXPORT_SYMBOL_GPL(blk_mq_freeze_queue_nomemsave);
 
-bool __blk_mq_unfreeze_queue(struct request_queue *q, bool force_atomic)
+static bool blk_mq_do_unfreeze_queue(struct request_queue *q,
+				     bool force_atomic, bool release_lock)
 {
 	bool unfreeze;
 
@@ -222,15 +223,27 @@ bool __blk_mq_unfreeze_queue(struct request_queue *q, bool force_atomic)
 		wake_up_all(&q->mq_freeze_wq);
 	}
 	unfreeze = blk_unfreeze_check_owner(q);
+	/*
+	 * Release the lockdep maps before dropping mq_freeze_lock. Once the
+	 * lock is dropped, the freeze depth may already be zero and a new
+	 * freezer can overwrite ->mq_freeze_disk_dead and
+	 * ->mq_freeze_queue_dying, which decide what has to be released.
+	 */
+	if (unfreeze && release_lock)
+		blk_unfreeze_release_lock(q);
 	mutex_unlock(&q->mq_freeze_lock);
 
 	return unfreeze;
 }
 
+bool __blk_mq_unfreeze_queue(struct request_queue *q, bool force_atomic)
+{
+	return blk_mq_do_unfreeze_queue(q, force_atomic, false);
+}
+
 void blk_mq_unfreeze_queue_nomemrestore(struct request_queue *q)
 {
-	if (__blk_mq_unfreeze_queue(q, false))
-		blk_unfreeze_release_lock(q);
+	blk_mq_do_unfreeze_queue(q, false, true);
 }
 EXPORT_SYMBOL_GPL(blk_mq_unfreeze_queue_nomemrestore);
 
