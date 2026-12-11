@@ -208,6 +208,32 @@ void blk_mq_freeze_queue_nomemsave(struct request_queue *q)
 }
 EXPORT_SYMBOL_GPL(blk_mq_freeze_queue_nomemsave);
 
+/* DEBUG syzbot 0c1cc7a4dd90af186bc8: snapshot as seen under mq_freeze_lock */
+static bool __blk_mq_unfreeze_queue_dbg(struct request_queue *q,
+					bool force_atomic, bool *disk_dead,
+					bool *queue_dying)
+{
+	bool unfreeze;
+
+	mutex_lock(&q->mq_freeze_lock);
+	if (force_atomic)
+		q->q_usage_counter.data->force_atomic = true;
+	q->mq_freeze_depth--;
+	WARN_ON_ONCE(q->mq_freeze_depth < 0);
+	if (!q->mq_freeze_depth) {
+		percpu_ref_resurrect(&q->q_usage_counter);
+		wake_up_all(&q->mq_freeze_wq);
+	}
+	unfreeze = blk_unfreeze_check_owner(q);
+#ifdef CONFIG_LOCKDEP
+	*disk_dead = q->mq_freeze_disk_dead;
+	*queue_dying = q->mq_freeze_queue_dying;
+#endif
+	mutex_unlock(&q->mq_freeze_lock);
+
+	return unfreeze;
+}
+
 bool __blk_mq_unfreeze_queue(struct request_queue *q, bool force_atomic)
 {
 	bool unfreeze;
@@ -229,8 +255,21 @@ bool __blk_mq_unfreeze_queue(struct request_queue *q, bool force_atomic)
 
 void blk_mq_unfreeze_queue_nomemrestore(struct request_queue *q)
 {
-	if (__blk_mq_unfreeze_queue(q, false))
+	bool disk_dead = false, queue_dying = false;
+
+	if (__blk_mq_unfreeze_queue_dbg(q, false, &disk_dead, &queue_dying)) {
+#ifdef CONFIG_LOCKDEP
+		WARN(disk_dead != q->mq_freeze_disk_dead ||
+		     queue_dying != q->mq_freeze_queue_dying,
+		     "freeze snapshot changed before lockdep release: disk_dead %d->%d queue_dying %d->%d owner %s/%d depth %d\n",
+		     disk_dead, q->mq_freeze_disk_dead,
+		     queue_dying, q->mq_freeze_queue_dying,
+		     q->mq_freeze_owner ? q->mq_freeze_owner->comm : "(none)",
+		     q->mq_freeze_owner ? task_pid_nr(q->mq_freeze_owner) : -1,
+		     q->mq_freeze_depth);
+#endif
 		blk_unfreeze_release_lock(q);
+	}
 }
 EXPORT_SYMBOL_GPL(blk_mq_unfreeze_queue_nomemrestore);
 
