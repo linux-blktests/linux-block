@@ -98,6 +98,7 @@ struct blkcg {
 
 	struct radix_tree_root		blkg_tree;
 	struct blkcg_gq	__rcu		*blkg_hint;
+	unsigned long			blkg_hint_jiffies;
 	struct hlist_head		blkg_list;
 
 	struct blkcg_policy_data	*cpd[BLKCG_MAX_POLS];
@@ -457,6 +458,12 @@ static inline void blkcg_clear_delay(struct blkcg_gq *blkg)
 	/* We only want 1 person clearing the congestion count for this blkg. */
 	if (old && atomic_try_cmpxchg(&blkg->use_delay, &old, 0))
 		blkcg_dec_congestion_count(blkg->blkcg);
+}
+
+/* %NULL ->bi_blkg stands for the root blkg, see blkcg_active_key */
+static inline struct blkcg_gq *bio_blkg(struct bio *bio)
+{
+	return bio->bi_blkg ?: bdev_get_queue(bio->bi_bdev)->root_blkg;
 }
 
 /**
