@@ -772,13 +772,22 @@ static void __del_gendisk(struct gendisk *disk)
 	 * If the disk does not own the queue, allow using passthrough requests
 	 * again.  Else leave the queue frozen to fail all I/O.
 	 */
-	if (!test_bit(GD_OWNS_QUEUE, &disk->state))
+	if (!test_bit(GD_OWNS_QUEUE, &disk->state)) {
+		/*
+		 * Release before unfreezing: once the queue is unfrozen, a new
+		 * freezer may overwrite the state blk_unfreeze_release_lock()
+		 * depends on.
+		 */
+		if (start_drain)
+			blk_unfreeze_release_lock(q);
 		__blk_mq_unfreeze_queue(q, true);
-	else if (queue_is_mq(q))
-		blk_mq_exit_queue(q);
-
-	if (start_drain)
-		blk_unfreeze_release_lock(q);
+	} else {
+		if (queue_is_mq(q))
+			blk_mq_exit_queue(q);
+		/* The queue stays frozen, so the freeze state can't change. */
+		if (start_drain)
+			blk_unfreeze_release_lock(q);
+	}
 }
 
 static void disable_elv_switch(struct request_queue *q)
