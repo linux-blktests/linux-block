@@ -1150,29 +1150,35 @@ again:
 static blk_status_t copy_to_nullb(struct nullb *nullb, void *source,
 				  loff_t pos, size_t n, bool is_fua)
 {
-	size_t temp, count = 0;
+	unsigned int blocksize = nullb->dev->blocksize;
+	bool cached = null_cache_active(nullb);
+	size_t temp, block, count = 0;
 	struct nullb_page *t_page;
 	sector_t sector;
 
 	while (count < n) {
-		temp = min3(nullb->dev->blocksize, n - count,
-			    PAGE_SIZE - offset_in_page(pos));
+		temp = min(n - count, PAGE_SIZE - offset_in_page(pos));
+		if (cached)
+			temp = min_t(size_t, blocksize, temp);
+		else if (unlikely(!blocksize))
+			return BLK_STS_IOERR;
 		sector = pos >> SECTOR_SHIFT;
 
-		if (null_cache_active(nullb) && !is_fua)
+		if (cached && !is_fua)
 			null_make_cache_space(nullb, PAGE_SIZE);
 
-		t_page = null_insert_page(nullb, sector,
-			!null_cache_active(nullb) || is_fua);
+		t_page = null_insert_page(nullb, sector, !cached || is_fua);
 		if (!t_page)
 			return BLK_STS_NOSPC;
 
 		memcpy_to_page(t_page->page, offset_in_page(pos),
 			       source + count, temp);
 
-		__set_bit(sector & SECTOR_MASK, t_page->bitmap);
+		for (block = 0; block < temp; block += blocksize)
+			__set_bit(((pos + block) >> SECTOR_SHIFT) & SECTOR_MASK,
+				  t_page->bitmap);
 
-		if (is_fua)
+		if (cached && is_fua)
 			null_free_sector(nullb, sector, true);
 
 		count += temp;
@@ -1181,12 +1187,66 @@ static blk_status_t copy_to_nullb(struct nullb *nullb, void *source,
 	return BLK_STS_OK;
 }
 
+static void null_copy_read_run(struct nullb_page *page, void *dest,
+			       size_t offset, size_t len, bool present)
+{
+	if (present)
+		memcpy_from_page(dest, page->page, offset, len);
+	else
+		memset(dest, 0, len);
+}
+
+static void copy_from_uncached_nullb(struct nullb *nullb, void *dest,
+				     loff_t pos, size_t n)
+{
+	unsigned int blocksize = nullb->dev->blocksize;
+
+	while (n) {
+		size_t offset = offset_in_page(pos);
+		size_t len = min(n, PAGE_SIZE - offset);
+		size_t start = 0, next;
+		struct nullb_page *page;
+		bool present;
+
+		page = __null_lookup_page(nullb, pos >> SECTOR_SHIFT, true, false);
+		if (!page) {
+			memset(dest, 0, len);
+			goto advance;
+		}
+
+		present = test_bit(offset >> SECTOR_SHIFT, page->bitmap);
+		for (next = blocksize; next < len; next += blocksize) {
+			bool valid = test_bit((offset + next) >> SECTOR_SHIFT,
+					      page->bitmap);
+
+			if (valid == present)
+				continue;
+			null_copy_read_run(page, dest + start, offset + start,
+					   next - start, present);
+			start = next;
+			present = valid;
+		}
+		null_copy_read_run(page, dest + start, offset + start,
+				   len - start, present);
+advance:
+		dest += len;
+		pos += len;
+		n -= len;
+	}
+}
+
 static void copy_from_nullb(struct nullb *nullb, void *dest, loff_t pos,
 			    size_t n)
 {
 	size_t temp, count = 0;
 	struct nullb_page *t_page;
 	sector_t sector;
+
+	if (nullb->dev->blocksize && nullb->dev->blocksize < PAGE_SIZE &&
+	    !null_cache_active(nullb)) {
+		copy_from_uncached_nullb(nullb, dest, pos, n);
+		return;
+	}
 
 	while (count < n) {
 		temp = min3(nullb->dev->blocksize, n - count,
@@ -1206,14 +1266,59 @@ static void copy_from_nullb(struct nullb *nullb, void *dest, loff_t pos,
 	}
 }
 
+static void null_discard_sparse(struct nullb *nullb, sector_t sector,
+				sector_t end, unsigned int stride)
+{
+	struct radix_tree_root *root = &nullb->dev->data;
+	struct radix_tree_iter iter;
+	void __rcu **slot;
+
+	radix_tree_for_each_slot(slot, root, &iter, sector >> PAGE_SECTORS_SHIFT) {
+		sector_t page_sector = (sector_t)iter.index << PAGE_SECTORS_SHIFT;
+		sector_t pos = max(sector, page_sector);
+		sector_t limit = min(end, page_sector + PAGE_SECTORS);
+		struct nullb_page *page;
+
+		if (page_sector >= end)
+			break;
+
+		/* Keep the original logical block stride across backing pages. */
+		pos = sector + round_up(pos - sector, (sector_t)stride);
+		if (pos >= limit)
+			continue;
+		page = radix_tree_deref_slot_protected(slot, &nullb->lock);
+		if (stride == 1)
+			bitmap_clear(page->bitmap, pos & SECTOR_MASK, limit - pos);
+		else
+			for (; pos < limit; pos += stride)
+				__clear_bit(pos & SECTOR_MASK, page->bitmap);
+
+		if (null_page_empty(page)) {
+			radix_tree_iter_delete(root, &iter, slot);
+			null_free_page(page);
+			/* The final 32-bit chunk can wrap both cursor fields. */
+			if (!IS_ENABLED(CONFIG_64BIT) && !iter.index &&
+			    !iter.next_index)
+				break;
+		}
+	}
+}
+
 blk_status_t null_handle_discard(struct nullb_device *dev,
 				 sector_t sector, sector_t nr_sectors)
 {
 	struct nullb *nullb = dev->nullb;
 	size_t n = nr_sectors << SECTOR_SHIFT;
+	sector_t end = sector + (n >> SECTOR_SHIFT);
+	unsigned int stride = dev->blocksize >> SECTOR_SHIFT;
 	size_t temp;
 
 	spin_lock_irq(&nullb->lock);
+	if (!null_cache_active(nullb) && n && stride &&
+	    (end - 1) >> PAGE_SECTORS_SHIFT <= ULONG_MAX) {
+		null_discard_sparse(nullb, sector, end, stride);
+		goto unlock;
+	}
 	while (n > 0) {
 		temp = min_t(size_t, n, dev->blocksize);
 		null_free_sector(nullb, sector, false);
@@ -1222,6 +1327,7 @@ blk_status_t null_handle_discard(struct nullb_device *dev,
 		sector += temp >> SECTOR_SHIFT;
 		n -= temp;
 	}
+unlock:
 	spin_unlock_irq(&nullb->lock);
 
 	return BLK_STS_OK;
