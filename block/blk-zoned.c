@@ -165,16 +165,16 @@ static inline bool blk_zstate_is_conv(enum blk_zstate zs)
 struct blk_zone_wplug {
 	struct hlist_node	node;
 	struct list_head	entry;
-	struct bio_list		bio_list;
+	struct bio_list		bio_list __guarded_by(&lock);
 	struct work_struct	bio_work;
 	struct rcu_head		rcu_head;
 	struct gendisk		*disk;
 	spinlock_t		lock;
 	refcount_t		ref;
-	unsigned int		flags;
+	unsigned int		flags __guarded_by(&lock);
 	unsigned int		zone_no;
-	unsigned int		wp_offset;
-	enum blk_zone_cond	cond;
+	unsigned int		wp_offset __guarded_by(&lock);
+	enum blk_zone_cond	cond __guarded_by(&lock);
 };
 
 static inline bool disk_need_zone_resources(struct gendisk *disk)
@@ -633,6 +633,7 @@ static bool disk_zone_is_last(struct gendisk *disk, struct blk_zone *zone)
 
 static bool disk_zone_wplug_is_full(struct gendisk *disk,
 				    struct blk_zone_wplug *zwplug)
+	__must_hold(&zwplug->lock)
 {
 	if (zwplug->zone_no < disk->nr_zones - 1)
 		return zwplug->wp_offset >= disk->zone_capacity;
@@ -640,6 +641,7 @@ static bool disk_zone_wplug_is_full(struct gendisk *disk,
 }
 
 static bool disk_zone_wplug_is_offline_or_readonly(struct blk_zone_wplug *zwplug)
+	__must_hold(&zwplug->lock)
 {
 	return disk_zone_cond_is_offline_or_readonly(zwplug->cond);
 }
@@ -675,11 +677,10 @@ static bool disk_insert_zone_wplug(struct gendisk *disk,
 	 */
 	zones_state = rcu_dereference_check(disk->zones_state,
 				lockdep_is_held(&disk->zone_wplugs_hash_lock));
-	if (zones_state)
-		zwplug->cond =
-			blk_zstate_to_zone_cond(zones_state[zwplug->zone_no]);
-	else
-		zwplug->cond = BLK_ZONE_COND_ACTIVE;
+	/* Not yet published in zone_wplugs_hash, so zwplug->lock is unneeded. */
+	context_unsafe(zwplug->cond = zones_state ?
+		blk_zstate_to_zone_cond(zones_state[zwplug->zone_no]) :
+		BLK_ZONE_COND_ACTIVE);
 
 	hlist_add_head_rcu(&zwplug->node, &disk->zone_wplugs_hash[idx]);
 	atomic_inc(&disk->nr_zone_wplugs);
@@ -751,15 +752,27 @@ static void disk_free_zone_wplug(struct blk_zone_wplug *zwplug)
 {
 	struct gendisk *disk = zwplug->disk;
 	unsigned long flags;
+	unsigned int zwp_flags;
+	bool empty;
 
-	WARN_ON_ONCE(!(zwplug->flags & BLK_ZONE_WPLUG_DEAD));
-	WARN_ON_ONCE(zwplug->flags & BLK_ZONE_WPLUG_PLUGGED);
-	WARN_ON_ONCE(!bio_list_empty(&zwplug->bio_list));
+	/*
+	 * The last reference has been dropped and disk_free_zone_wplug() may
+	 * be called either with or without zwplug->lock held, so zwplug->lock
+	 * cannot be acquired here.
+	 */
+	zwp_flags = context_unsafe(zwplug->flags);
+	/* Same as above: zwplug->lock may or may not be held. */
+	empty = context_unsafe(bio_list_empty(&zwplug->bio_list));
+	WARN_ON_ONCE(!(zwp_flags & BLK_ZONE_WPLUG_DEAD));
+	WARN_ON_ONCE(zwp_flags & BLK_ZONE_WPLUG_PLUGGED);
+	WARN_ON_ONCE(!empty);
 
 	spin_lock_irqsave(&disk->zone_wplugs_hash_lock, flags);
 	blk_zstate_set(rcu_dereference_check(disk->zones_state,
 				lockdep_is_held(&disk->zone_wplugs_hash_lock)),
-		       disk->nr_zones, zwplug->zone_no, zwplug->cond, 0);
+		       disk->nr_zones, zwplug->zone_no,
+		       /* May be called with or without zwplug->lock held. */
+		       context_unsafe(zwplug->cond), 0);
 	hlist_del_init_rcu(&zwplug->node);
 	atomic_dec(&disk->nr_zone_wplugs);
 	spin_unlock_irqrestore(&disk->zone_wplugs_hash_lock, flags);
@@ -789,6 +802,7 @@ static inline void blk_zone_wplug_bio_io_error(struct blk_zone_wplug *zwplug,
  * Abort (fail) all plugged BIOs of a zone write plug.
  */
 static void disk_zone_wplug_abort(struct blk_zone_wplug *zwplug)
+	__must_hold(&zwplug->lock)
 {
 	struct gendisk *disk = zwplug->disk;
 	struct bio *bio;
@@ -826,6 +840,7 @@ static void disk_zone_wplug_abort(struct blk_zone_wplug *zwplug)
  * unhashed when its last reference is dropped.
  */
 static void disk_mark_zone_wplug_dead(struct blk_zone_wplug *zwplug)
+	__must_hold(&zwplug->lock)
 {
 	lockdep_assert_held(&zwplug->lock);
 
@@ -836,6 +851,7 @@ static void disk_mark_zone_wplug_dead(struct blk_zone_wplug *zwplug)
 }
 
 static inline bool disk_check_zone_wplug_dead(struct blk_zone_wplug *zwplug)
+	__must_hold(&zwplug->lock)
 {
 	if (disk_zone_wplug_is_offline_or_readonly(zwplug)) {
 		disk_zone_wplug_abort(zwplug);
@@ -904,11 +920,13 @@ again:
 
 	INIT_HLIST_NODE(&zwplug->node);
 	refcount_set(&zwplug->ref, 2);
-	spin_lock_init(&zwplug->lock);
-	zwplug->flags = 0;
+	scoped_guard(spinlock_init, &zwplug->lock) {
+		zwplug->flags = 0;
+		zwplug->wp_offset =
+			bdev_offset_from_zone_start(disk->part0, sector);
+		bio_list_init(&zwplug->bio_list);
+	}
 	zwplug->zone_no = zno;
-	zwplug->wp_offset = bdev_offset_from_zone_start(disk->part0, sector);
-	bio_list_init(&zwplug->bio_list);
 	INIT_WORK(&zwplug->bio_work, blk_zone_wplug_bio_work);
 	INIT_LIST_HEAD(&zwplug->entry);
 	zwplug->disk = disk;
@@ -931,6 +949,7 @@ again:
  */
 static void disk_zone_wplug_update_cond(struct gendisk *disk,
 					struct blk_zone_wplug *zwplug)
+	__must_hold(&zwplug->lock)
 {
 	lockdep_assert_held(&zwplug->lock);
 
@@ -951,6 +970,7 @@ static void disk_zone_wplug_update_cond(struct gendisk *disk,
 static void disk_zone_wplug_set_wp_offset(struct gendisk *disk,
 					  struct blk_zone_wplug *zwplug,
 					  unsigned int wp_offset)
+	__must_hold(&zwplug->lock)
 {
 	lockdep_assert_held(&zwplug->lock);
 
@@ -1373,6 +1393,7 @@ void blk_zone_mgmt_bio_endio(struct bio *bio)
 
 static void disk_zone_wplug_schedule_work(struct gendisk *disk,
 					  struct blk_zone_wplug *zwplug)
+	__must_hold(&zwplug->lock)
 {
 	lockdep_assert_held(&zwplug->lock);
 
@@ -1394,6 +1415,7 @@ static void disk_zone_wplug_schedule_work(struct gendisk *disk,
 static inline void disk_zone_wplug_add_bio(struct gendisk *disk,
 				struct blk_zone_wplug *zwplug,
 				struct bio *bio, unsigned int nr_segs)
+	__must_hold(&zwplug->lock)
 {
 	/*
 	 * Grab an extra reference on the BIO request queue usage counter.
@@ -1549,6 +1571,7 @@ void blk_zone_write_plug_init_request(struct request *req)
  */
 static bool blk_zone_wplug_prepare_bio(struct blk_zone_wplug *zwplug,
 				       struct bio *bio)
+	__must_hold(&zwplug->lock)
 {
 	struct gendisk *disk = bio->bi_bdev->bd_disk;
 
@@ -2081,6 +2104,7 @@ static unsigned int disk_get_nr_zones(struct gendisk *disk, sector_t capacity)
 #define BLK_ZONE_WPLUG_DEFAULT_POOL_SIZE	128
 
 static int disk_alloc_zone_resources(struct gendisk *disk, sector_t capacity)
+	__must_hold(&disk->zone_revalidate_mutex)
 {
 	struct queue_limits *lim = &disk->queue->limits;
 	unsigned int nr_zones, pool_size, i;
@@ -2227,6 +2251,7 @@ struct blk_revalidate_zone_args {
 
 static int disk_init_revalidate_args(struct gendisk *disk,
 				     struct blk_revalidate_zone_args *args)
+	__must_hold(&disk->zone_revalidate_mutex)
 {
 	args->disk = disk;
 	args->nr_zones = disk_get_nr_zones(disk, args->capacity);
@@ -2247,6 +2272,7 @@ static int disk_init_revalidate_args(struct gendisk *disk,
  */
 static int disk_revalidate_zone_resources(struct gendisk *disk,
 					  struct blk_revalidate_zone_args *args)
+	__must_hold(&disk->zone_revalidate_mutex)
 {
 	struct request_queue *q = disk->queue;
 	unsigned int nr_seq_zones;
@@ -2354,6 +2380,7 @@ static void disk_drop_zone_wplug(struct blk_zone_wplug *zwplug, void *data)
 
 static int disk_revalidate_capacity(struct gendisk *disk,
 				    struct blk_revalidate_zone_args *args)
+	__must_hold(&disk->zone_revalidate_mutex)
 {
 	struct queue_limits *lim = &disk->queue->limits;
 	sector_t zone_sectors = lim->chunk_sectors;
@@ -2561,6 +2588,7 @@ static int blk_revalidate_zone_cb(struct blk_zone *zone, unsigned int idx,
 }
 
 static int disk_revalidate_zones(struct gendisk *disk, bool drop_all_zwplugs)
+	__must_hold(&disk->zone_revalidate_mutex)
 {
 	struct blk_revalidate_zone_args args = { };
 	struct blk_report_zones_args rep_args = {

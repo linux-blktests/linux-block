@@ -173,13 +173,13 @@ struct kyber_queue_data {
 
 struct kyber_hctx_data {
 	spinlock_t lock;
-	struct list_head rqs[KYBER_NUM_DOMAINS];
-	unsigned int cur_domain;
-	unsigned int batching;
+	struct list_head rqs[KYBER_NUM_DOMAINS] __guarded_by(&lock);
+	unsigned int cur_domain __guarded_by(&lock);
+	unsigned int batching __guarded_by(&lock);
 	struct kyber_ctx_queue *kcqs;
 	struct sbitmap kcq_map[KYBER_NUM_DOMAINS];
 	struct sbq_wait domain_wait[KYBER_NUM_DOMAINS];
-	struct sbq_wait_state *domain_ws[KYBER_NUM_DOMAINS];
+	struct sbq_wait_state *domain_ws[KYBER_NUM_DOMAINS] __guarded_by(&lock);
 	atomic_t wait_index[KYBER_NUM_DOMAINS];
 };
 
@@ -483,10 +483,14 @@ static int kyber_init_hctx(struct blk_mq_hw_ctx *hctx, unsigned int hctx_idx)
 		}
 	}
 
-	spin_lock_init(&khd->lock);
+	scoped_guard(spinlock_init, &khd->lock) {
+		for (i = 0; i < KYBER_NUM_DOMAINS; i++)
+			INIT_LIST_HEAD(&khd->rqs[i]);
+		khd->cur_domain = 0;
+		khd->batching = 0;
+	}
 
 	for (i = 0; i < KYBER_NUM_DOMAINS; i++) {
-		INIT_LIST_HEAD(&khd->rqs[i]);
 		khd->domain_wait[i].sbq = NULL;
 		init_waitqueue_func_entry(&khd->domain_wait[i].wait,
 					  kyber_domain_wake);
@@ -494,9 +498,6 @@ static int kyber_init_hctx(struct blk_mq_hw_ctx *hctx, unsigned int hctx_idx)
 		INIT_LIST_HEAD(&khd->domain_wait[i].wait.entry);
 		atomic_set(&khd->wait_index[i], 0);
 	}
-
-	khd->cur_domain = 0;
-	khd->batching = 0;
 
 	hctx->sched_data = khd;
 
@@ -667,6 +668,7 @@ static bool flush_busy_kcq(struct sbitmap *sb, unsigned int bitnr, void *data)
 static void kyber_flush_busy_kcqs(struct kyber_hctx_data *khd,
 				  unsigned int sched_domain,
 				  struct list_head *list)
+	__must_hold(&khd->lock)
 {
 	struct flush_kcq_data data = {
 		.khd = khd,
@@ -692,6 +694,7 @@ static int kyber_domain_wake(wait_queue_entry_t *wqe, unsigned mode, int flags,
 static int kyber_get_domain_token(struct kyber_queue_data *kqd,
 				  struct kyber_hctx_data *khd,
 				  struct blk_mq_hw_ctx *hctx)
+	__must_hold(&khd->lock)
 {
 	unsigned int sched_domain = khd->cur_domain;
 	struct sbitmap_queue *domain_tokens = &kqd->domain_tokens[sched_domain];
@@ -740,6 +743,7 @@ static struct request *
 kyber_dispatch_cur_domain(struct kyber_queue_data *kqd,
 			  struct kyber_hctx_data *khd,
 			  struct blk_mq_hw_ctx *hctx)
+	__must_hold(&khd->lock)
 {
 	struct list_head *rqs;
 	struct request *rq;
@@ -908,6 +912,7 @@ static void *kyber_##name##_rqs_start(struct seq_file *m, loff_t *pos)	\
 									\
 static void *kyber_##name##_rqs_next(struct seq_file *m, void *v,	\
 				     loff_t *pos)			\
+	__must_hold(&KYBER_HCTX_DATA(HCTX_FROM_SEQ_FILE(m))->lock)	\
 {									\
 	struct blk_mq_hw_ctx *hctx = m->private;			\
 	struct kyber_hctx_data *khd = hctx->sched_data;			\
@@ -950,8 +955,10 @@ static int kyber_cur_domain_show(void *data, struct seq_file *m)
 {
 	struct blk_mq_hw_ctx *hctx = data;
 	struct kyber_hctx_data *khd = hctx->sched_data;
+	/* Racy debugfs read. */
+	unsigned int cur_domain = data_race(READ_ONCE(khd->cur_domain));
 
-	seq_printf(m, "%s\n", kyber_domain_names[khd->cur_domain]);
+	seq_printf(m, "%s\n", kyber_domain_names[cur_domain]);
 	return 0;
 }
 
@@ -960,7 +967,8 @@ static int kyber_batching_show(void *data, struct seq_file *m)
 	struct blk_mq_hw_ctx *hctx = data;
 	struct kyber_hctx_data *khd = hctx->sched_data;
 
-	seq_printf(m, "%u\n", khd->batching);
+	/* Racy debugfs read. */
+	seq_printf(m, "%u\n", data_race(READ_ONCE(khd->batching)));
 	return 0;
 }
 

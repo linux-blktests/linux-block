@@ -415,18 +415,18 @@ struct ioc {
 	struct ioc_margins		margins;
 	u32				period_us;
 	u32				timer_slack_ns;
-	u64				vrate_min;
-	u64				vrate_max;
+	u64				vrate_min __guarded_by(&lock);
+	u64				vrate_max __guarded_by(&lock);
 
 	spinlock_t			lock;
 	struct timer_list		timer;
-	struct list_head		active_iocgs;	/* active cgroups */
+	struct list_head		active_iocgs __guarded_by(&lock); /* active cgroups */
 	struct ioc_pcpu_stat __percpu	*pcpu_stat;
 
-	enum ioc_running		running;
+	enum ioc_running		running __guarded_by(&lock);
 	atomic64_t			vtime_rate;
 	u64				vtime_base_rate;
-	s64				vtime_err;
+	s64				vtime_err __guarded_by(&lock);
 
 	seqcount_spinlock_t		period_seqcount;
 	u64				period_at;	/* wallclock starttime */
@@ -435,19 +435,19 @@ struct ioc {
 	atomic64_t			cur_period;	/* inc'd each period */
 	int				busy_level;	/* saturation history */
 
-	bool				weights_updated;
+	bool				weights_updated __guarded_by(&lock);
 	atomic_t			hweight_gen;	/* for lazy hweights */
 
 	/* debt forgivness */
-	u64				dfgv_period_at;
-	u64				dfgv_period_rem;
-	u64				dfgv_usage_us_sum;
+	u64				dfgv_period_at __guarded_by(&lock);
+	u64				dfgv_period_rem __guarded_by(&lock);
+	u64				dfgv_usage_us_sum __guarded_by(&lock);
 
-	u64				autop_too_fast_at;
-	u64				autop_too_slow_at;
-	int				autop_idx;
-	bool				user_qos_params:1;
-	bool				user_cost_model:1;
+	u64				autop_too_fast_at __guarded_by(&lock);
+	u64				autop_too_slow_at __guarded_by(&lock);
+	int				autop_idx __guarded_by(&lock);
+	bool				user_qos_params:1 __guarded_by(&lock);
+	bool				user_cost_model:1 __guarded_by(&lock);
 };
 
 struct iocg_pcpu_stat {
@@ -784,6 +784,7 @@ static inline u32 iocg_hweight_cache_inuse(struct ioc_gq *iocg)
 #include <trace/events/iocost.h>
 
 static void ioc_refresh_margins(struct ioc *ioc)
+	__must_hold(&ioc->lock)
 {
 	struct ioc_margins *margins = &ioc->margins;
 	u32 period_us = ioc->period_us;
@@ -796,6 +797,7 @@ static void ioc_refresh_margins(struct ioc *ioc)
 
 /* latency Qos params changed, update period_us and all the dependent params */
 static void ioc_refresh_period_us(struct ioc *ioc)
+	__must_hold(&ioc->lock)
 {
 	u32 ppm, lat, multi, period_us;
 
@@ -838,6 +840,7 @@ static void ioc_refresh_period_us(struct ioc *ioc)
  *  the init path.
  */
 static int ioc_autop_idx(struct ioc *ioc, struct gendisk *disk)
+	__must_hold(&ioc->lock)
 {
 	int idx = ioc->autop_idx;
 	const struct ioc_params *p = &autop[idx];
@@ -928,6 +931,7 @@ static void calc_lcoefs(u64 bps, u64 seqiops, u64 randiops,
 }
 
 static void ioc_refresh_lcoefs(struct ioc *ioc)
+	__must_hold(&ioc->lock)
 {
 	u64 *u = ioc->params.i_lcoefs;
 	u64 *c = ioc->params.lcoefs;
@@ -947,6 +951,7 @@ static void ioc_refresh_lcoefs(struct ioc *ioc)
  */
 static bool ioc_refresh_params_disk(struct ioc *ioc, bool force,
 				    struct gendisk *disk)
+	__must_hold(&ioc->lock)
 {
 	const struct ioc_params *p;
 	int idx;
@@ -985,6 +990,7 @@ static bool ioc_refresh_params_disk(struct ioc *ioc, bool force,
 }
 
 static bool ioc_refresh_params(struct ioc *ioc, bool force)
+	__must_hold(&ioc->lock)
 {
 	return ioc_refresh_params_disk(ioc, force, ioc->rqos.disk);
 }
@@ -997,6 +1003,7 @@ static bool ioc_refresh_params(struct ioc *ioc, bool force)
  * matches what got lost.
  */
 static void ioc_refresh_vrate(struct ioc *ioc, struct ioc_now *now)
+	__must_hold(&ioc->lock)
 {
 	s64 pleft = ioc->period_at + ioc->period_us - now->now;
 	s64 vperiod = ioc->period_us * ioc->vtime_base_rate;
@@ -1029,6 +1036,7 @@ done:
 static void ioc_adjust_base_vrate(struct ioc *ioc, u32 rq_wait_pct,
 				  int nr_lagging, int nr_shortages,
 				  int prev_busy_level, u32 *missed_ppm)
+	__must_hold(&ioc->lock)
 {
 	u64 vrate = ioc->vtime_base_rate;
 	u64 vrate_min = ioc->vrate_min, vrate_max = ioc->vrate_max;
@@ -1100,6 +1108,7 @@ static void ioc_now(struct ioc *ioc, struct ioc_now *now)
 }
 
 static void ioc_start_period(struct ioc *ioc, struct ioc_now *now)
+	__must_hold(&ioc->lock)
 {
 	WARN_ON_ONCE(ioc->running != IOC_RUNNING);
 
@@ -1188,6 +1197,7 @@ static void __propagate_weights(struct ioc_gq *iocg, u32 active, u32 inuse,
 }
 
 static void commit_weights(struct ioc *ioc)
+	__must_hold(&ioc->lock)
 {
 	lockdep_assert_held(&ioc->lock);
 
@@ -1201,6 +1211,7 @@ static void commit_weights(struct ioc *ioc)
 
 static void propagate_weights(struct ioc_gq *iocg, u32 active, u32 inuse,
 			      bool save, struct ioc_now *now)
+	__must_hold(&iocg->ioc->lock)
 {
 	__propagate_weights(iocg, active, inuse, save, now);
 	commit_weights(iocg->ioc);
@@ -1402,6 +1413,7 @@ fail_unlock:
 }
 
 static bool iocg_kick_delay(struct ioc_gq *iocg, struct ioc_now *now)
+	__must_hold(&iocg->waitq.lock)
 {
 	struct ioc *ioc = iocg->ioc;
 	struct blkcg_gq *blkg = iocg_to_blkg(iocg);
@@ -1468,6 +1480,7 @@ static bool iocg_kick_delay(struct ioc_gq *iocg, struct ioc_now *now)
 
 static void iocg_incur_debt(struct ioc_gq *iocg, u64 abs_cost,
 			    struct ioc_now *now)
+	__must_hold(&iocg->waitq.lock)
 {
 	struct iocg_pcpu_stat *gcs;
 
@@ -1493,6 +1506,8 @@ static void iocg_incur_debt(struct ioc_gq *iocg, u64 abs_cost,
 
 static void iocg_pay_debt(struct ioc_gq *iocg, u64 abs_vpay,
 			  struct ioc_now *now)
+	__must_hold(&iocg->ioc->lock)
+	__must_hold(&iocg->waitq.lock)
 {
 	lockdep_assert_held(&iocg->ioc->lock);
 	lockdep_assert_held(&iocg->waitq.lock);
@@ -1550,6 +1565,7 @@ static int iocg_wake_fn(struct wait_queue_entry *wq_entry, unsigned mode,
  */
 static void iocg_kick_waitq(struct ioc_gq *iocg, bool pay_debt,
 			    struct ioc_now *now)
+	__must_hold(&iocg->waitq.lock)
 {
 	struct ioc *ioc = iocg->ioc;
 	struct iocg_wake_ctx ctx = { .iocg = iocg };
@@ -1809,10 +1825,11 @@ static void iocg_flush_stat(struct list_head *target_iocgs, struct ioc_now *now)
  * capacity. @hwm is the upper bound and used to signal no donation. This
  * function also throws away @iocg's excess budget.
  */
-static u32 hweight_after_donation(struct ioc_gq *iocg, u32 old_hwi, u32 hwm,
-				  u32 usage, struct ioc_now *now)
+static u32 hweight_after_donation(struct ioc *ioc, struct ioc_gq *iocg,
+				  u32 old_hwi, u32 hwm, u32 usage,
+				  struct ioc_now *now)
+	__must_hold(&ioc->lock)
 {
-	struct ioc *ioc = iocg->ioc;
 	u64 vtime = atomic64_read(&iocg->vtime);
 	s64 excess, delta, target, new_hwi;
 
@@ -2146,6 +2163,7 @@ out:
  */
 static void ioc_forgive_debts(struct ioc *ioc, u64 usage_us_sum, int nr_debtors,
 			      struct ioc_now *now)
+	__must_hold(&ioc->lock)
 {
 	struct ioc_gq *iocg;
 	u64 dur, usage_pct, nr_cycles, nr_cycles_shift;
@@ -2238,6 +2256,7 @@ static void ioc_forgive_debts(struct ioc *ioc, u64 usage_us_sum, int nr_debtors,
  * iocgs.
  */
 static int ioc_check_iocgs(struct ioc *ioc, struct ioc_now *now)
+	__must_hold(&ioc->lock)
 {
 	int nr_debtors = 0;
 	struct ioc_gq *iocg, *tiocg;
@@ -2408,8 +2427,8 @@ static void ioc_timer_fn(struct timer_list *timer)
 			 */
 			current_hweight(iocg, &hwa, &old_hwi);
 			hwm = current_hweight_max(iocg);
-			new_hwi = hweight_after_donation(iocg, old_hwi, hwm,
-							 usage, &now);
+			new_hwi = hweight_after_donation(ioc, iocg, old_hwi,
+							 hwm, usage, &now);
 			/*
 			 * Donation calculation assumes hweight_after_donation
 			 * to be positive, a condition that a donor w/ hwa < 2
@@ -2699,6 +2718,7 @@ iocg_handle_over_budget(struct rq_qos *rqos, struct ioc_gq *iocg,
 			struct bio *bio, struct ioc_now *now,
 			struct iocg_wait *wait, bool use_debt, bool ioc_locked,
 			u64 abs_cost, u64 cost)
+	__must_hold(&iocg->waitq.lock)
 {
 	lockdep_assert_held(&iocg->waitq.lock);
 
@@ -3031,11 +3051,11 @@ static int blk_iocost_init(struct gendisk *disk)
 		local64_set(&ccs->rq_wait_ns, 0);
 	}
 
-	spin_lock_init(&ioc->lock);
 	timer_setup(&ioc->timer, ioc_timer_fn, 0);
-	INIT_LIST_HEAD(&ioc->active_iocgs);
-
-	ioc->running = IOC_IDLE;
+	scoped_guard(spinlock_init, &ioc->lock) {
+		INIT_LIST_HEAD(&ioc->active_iocgs);
+		ioc->running = IOC_IDLE;
+	}
 	ioc->vtime_base_rate = VTIME_PER_USEC;
 	atomic64_set(&ioc->vtime_rate, VTIME_PER_USEC);
 	seqcount_spinlock_init(&ioc->period_seqcount, &ioc->lock);

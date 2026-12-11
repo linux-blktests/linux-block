@@ -433,7 +433,7 @@ void bic_set_bfqq(struct bfq_io_cq *bic,
 	}
 }
 
-struct bfq_data *bic_to_bfqd(struct bfq_io_cq *bic)
+static struct bfq_data *bic_to_bfqd(struct bfq_io_cq *bic)
 {
 	return bic->icq.q->elevator->elevator_data;
 }
@@ -465,6 +465,7 @@ static struct bfq_io_cq *bfq_bic_lookup(struct request_queue *q)
  * driver that will restart queueing.
  */
 void bfq_schedule_dispatch(struct bfq_data *bfqd)
+	__must_hold(&bfqd->lock)
 {
 	lockdep_assert_held(&bfqd->lock);
 
@@ -2459,7 +2460,7 @@ static bool bfq_bio_merge(struct request_queue *q, struct bio *bio,
 		 * Make sure cgroup info is uptodate for current process before
 		 * considering the merge.
 		 */
-		bfq_bic_update_cgroup(bic, bio);
+		bfq_bic_update_cgroup(bfqd, bic, bio);
 
 		bfqd->bio_bfqq = bic_to_bfqq(bic, op_is_sync(bio->bi_opf),
 					     bfq_actuator_index(bfqd, bio));
@@ -2627,6 +2628,7 @@ static void bfq_bfqq_end_wr(struct bfq_queue *bfqq)
 
 void bfq_end_wr_async_queues(struct bfq_data *bfqd,
 			     struct bfq_group *bfqg)
+	__must_hold(&bfqd->lock)
 {
 	int i, j, k;
 
@@ -5433,6 +5435,7 @@ void bfq_put_cooperator(struct bfq_queue *bfqq)
 }
 
 static void bfq_exit_bfqq(struct bfq_data *bfqd, struct bfq_queue *bfqq)
+	__must_hold(&bfqd->lock)
 {
 	if (bfqq == bfqd->in_service_queue) {
 		__bfq_bfqq_expire(bfqd, bfqq, BFQQE_BUDGET_TIMEOUT);
@@ -5446,32 +5449,15 @@ static void bfq_exit_bfqq(struct bfq_data *bfqd, struct bfq_queue *bfqq)
 	bfq_release_process_ref(bfqd, bfqq);
 }
 
-static void bfq_exit_icq_bfqq(struct bfq_io_cq *bic, bool is_sync,
-			      unsigned int actuator_idx)
+static void bfq_exit_icq_bfqq(struct bfq_data *bfqd, struct bfq_io_cq *bic,
+			      bool is_sync, unsigned int actuator_idx)
+	__must_hold(&bfqd->lock)
 {
 	struct bfq_queue *bfqq = bic_to_bfqq(bic, is_sync, actuator_idx);
-	struct bfq_data *bfqd;
 
-	if (bfqq)
-		bfqd = bfqq->bfqd; /* NULL if scheduler already exited */
-
-	if (bfqq && bfqd) {
+	if (bfqq) {
 		bic_set_bfqq(bic, NULL, is_sync, actuator_idx);
 		bfq_exit_bfqq(bfqd, bfqq);
-	}
-}
-
-static void _bfq_exit_icq(struct bfq_io_cq *bic, unsigned int num_actuators)
-{
-	struct bfq_iocq_bfqq_data *bfqq_data = bic->bfqq_data;
-	unsigned int act_idx;
-
-	for (act_idx = 0; act_idx < num_actuators; act_idx++) {
-		if (bfqq_data[act_idx].stable_merge_bfqq)
-			bfq_put_stable_ref(bfqq_data[act_idx].stable_merge_bfqq);
-
-		bfq_exit_icq_bfqq(bic, true, act_idx);
-		bfq_exit_icq_bfqq(bic, false, act_idx);
 	}
 }
 
@@ -5479,24 +5465,22 @@ static void bfq_exit_icq(struct io_cq *icq)
 {
 	struct bfq_io_cq *bic = icq_to_bic(icq);
 	struct bfq_data *bfqd = bic_to_bfqd(bic);
+	struct bfq_iocq_bfqq_data *bfqq_data = bic->bfqq_data;
 	unsigned long flags;
+	unsigned int act_idx;
 
-	/*
-	 * If bfqd and thus bfqd->num_actuators is not available any
-	 * longer, then cycle over all possible per-actuator bfqqs in
-	 * next loop. We rely on bic being zeroed on creation, and
-	 * therefore on its unused per-actuator fields being NULL.
-	 *
-	 * bfqd is NULL if scheduler already exited, and in that case
-	 * this is the last time these queues are accessed.
-	 */
-	if (bfqd) {
-		spin_lock_irqsave(&bfqd->lock, flags);
-		_bfq_exit_icq(bic, bfqd->num_actuators);
-		spin_unlock_irqrestore(&bfqd->lock, flags);
-	} else {
-		_bfq_exit_icq(bic, BFQ_MAX_ACTUATORS);
+	if (WARN_ON_ONCE(!bfqd))
+		return;
+
+	spin_lock_irqsave(&bfqd->lock, flags);
+	for (act_idx = 0; act_idx < bfqd->num_actuators; act_idx++) {
+		if (bfqq_data[act_idx].stable_merge_bfqq)
+			bfq_put_stable_ref(bfqq_data[act_idx].stable_merge_bfqq);
+
+		bfq_exit_icq_bfqq(bfqd, bic, true, act_idx);
+		bfq_exit_icq_bfqq(bfqd, bic, false, act_idx);
 	}
+	spin_unlock_irqrestore(&bfqd->lock, flags);
 }
 
 /*
@@ -6232,7 +6216,8 @@ static inline void bfq_update_insert_stats(struct request_queue *q,
 					   blk_opf_t cmd_flags) {}
 #endif /* CONFIG_BFQ_CGROUP_DEBUG */
 
-static struct bfq_queue *bfq_init_rq(struct request *rq);
+static struct bfq_queue *bfq_init_rq(struct bfq_data *bfqd, struct request *rq)
+	__must_hold(&bfqd->lock);
 
 static void bfq_insert_request(struct blk_mq_hw_ctx *hctx, struct request *rq,
 			       blk_insert_t flags)
@@ -6249,7 +6234,7 @@ static void bfq_insert_request(struct blk_mq_hw_ctx *hctx, struct request *rq,
 		bfqg_stats_update_legacy_io(q, rq);
 #endif
 	spin_lock_irq(&bfqd->lock);
-	bfqq = bfq_init_rq(rq);
+	bfqq = bfq_init_rq(bfqd, rq);
 	if (blk_mq_sched_try_insert_merge(q, rq, &free)) {
 		spin_unlock_irq(&bfqd->lock);
 		blk_mq_free_requests(&free);
@@ -6345,6 +6330,7 @@ static void bfq_update_hw_tag(struct bfq_data *bfqd)
 }
 
 static void bfq_completed_request(struct bfq_queue *bfqq, struct bfq_data *bfqd)
+	__must_hold(&bfqd->lock)
 {
 	u64 now_ns;
 	u32 delta_us;
@@ -6925,11 +6911,10 @@ static struct bfq_queue *bfq_get_bfqq_handle_split(struct bfq_data *bfqd,
  * rq after rq has been inserted or merged. So, it is safe to execute
  * these preparation operations when rq is finally inserted or merged.
  */
-static struct bfq_queue *bfq_init_rq(struct request *rq)
+static struct bfq_queue *bfq_init_rq(struct bfq_data *bfqd, struct request *rq)
+	__must_hold(&bfqd->lock)
 {
-	struct request_queue *q = rq->q;
 	struct bio *bio = rq->bio;
-	struct bfq_data *bfqd = q->elevator->elevator_data;
 	struct bfq_io_cq *bic;
 	const int is_sync = rq_is_sync(rq);
 	struct bfq_queue *bfqq;
@@ -6950,7 +6935,7 @@ static struct bfq_queue *bfq_init_rq(struct request *rq)
 
 	bic = icq_to_bic(rq->elv.icq);
 	bfq_check_ioprio_change(bic, bio);
-	bfq_bic_update_cgroup(bic, bio);
+	bfq_bic_update_cgroup(bfqd, bic, bio);
 	bfqq = bfq_get_bfqq_handle_split(bfqd, bic, bio, a_idx, is_sync);
 
 	bfqq_request_allocated(bfqq);
@@ -7073,6 +7058,7 @@ static enum hrtimer_restart bfq_idle_slice_timer(struct hrtimer *timer)
 
 static void __bfq_put_async_bfqq(struct bfq_data *bfqd,
 				 struct bfq_queue **bfqq_ptr)
+	__must_hold(&bfqd->lock)
 {
 	struct bfq_queue *bfqq = *bfqq_ptr;
 
@@ -7094,6 +7080,7 @@ static void __bfq_put_async_bfqq(struct bfq_data *bfqd,
  * exist for sure until all the requests on a device are gone).
  */
 void bfq_put_async_queues(struct bfq_data *bfqd, struct bfq_group *bfqg)
+	__must_hold(&bfqd->lock)
 {
 	int i, j, k;
 

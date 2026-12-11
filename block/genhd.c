@@ -175,6 +175,8 @@ EXPORT_SYMBOL_GPL(bdev_count_inflight);
  *
  */
 #define BLKDEV_MAJOR_HASH_SIZE 255
+static DEFINE_MUTEX(major_names_lock);
+static DEFINE_SPINLOCK(major_names_spinlock);
 static struct blk_major_name {
 	struct blk_major_name *next;
 	int major;
@@ -182,9 +184,8 @@ static struct blk_major_name {
 #ifdef CONFIG_BLOCK_LEGACY_AUTOLOAD
 	void (*probe)(dev_t devt);
 #endif
-} *major_names[BLKDEV_MAJOR_HASH_SIZE];
-static DEFINE_MUTEX(major_names_lock);
-static DEFINE_SPINLOCK(major_names_spinlock);
+} *major_names[BLKDEV_MAJOR_HASH_SIZE]
+	__guarded_by(&major_names_lock, &major_names_spinlock);
 
 /* index in the above - for now: assume no multimajor ranges */
 static inline int major_to_index(unsigned major)
@@ -884,12 +885,12 @@ static ssize_t disk_badblocks_store(struct device *dev,
 static bool blk_probe_dev(dev_t devt)
 {
 	unsigned int major = MAJOR(devt);
-	struct blk_major_name **n;
+	struct blk_major_name *p;
 
 	mutex_lock(&major_names_lock);
-	for (n = &major_names[major_to_index(major)]; *n; n = &(*n)->next) {
-		if ((*n)->major == major && (*n)->probe) {
-			(*n)->probe(devt);
+	for (p = major_names[major_to_index(major)]; p; p = p->next) {
+		if (p->major == major && p->probe) {
+			p->probe(devt);
 			mutex_unlock(&major_names_lock);
 			return true;
 		}

@@ -33,12 +33,18 @@ extern struct dentry *blk_debugfs_root;
 
 struct blk_flush_queue {
 	spinlock_t		mq_flush_lock;
-	unsigned int		flush_pending_idx:1;
-	unsigned int		flush_running_idx:1;
-	blk_status_t 		rq_status;
-	unsigned long		flush_pending_since;
-	struct list_head	flush_queue[2];
-	unsigned long		flush_data_in_flight;
+	unsigned int		flush_pending_idx:1
+		__guarded_by(&mq_flush_lock);
+	unsigned int		flush_running_idx:1
+		__guarded_by(&mq_flush_lock);
+	blk_status_t		rq_status
+		__guarded_by(&mq_flush_lock);
+	unsigned long		flush_pending_since
+		__guarded_by(&mq_flush_lock);
+	struct list_head	flush_queue[2]
+		__guarded_by(&mq_flush_lock);
+	unsigned long		flush_data_in_flight
+		__guarded_by(&mq_flush_lock);
 	struct request		*flush_rq;
 	struct rcu_head		rcu_head;
 };
@@ -704,8 +710,10 @@ long compat_blkdev_ioctl(struct file *file, unsigned cmd, unsigned long arg);
 
 extern const struct address_space_operations def_blk_aops;
 
-int disk_register_independent_access_ranges(struct gendisk *disk);
-void disk_unregister_independent_access_ranges(struct gendisk *disk);
+int disk_register_independent_access_ranges(struct gendisk *disk)
+	__must_hold(&disk->queue->sysfs_lock);
+void disk_unregister_independent_access_ranges(struct gendisk *disk)
+	__must_hold(&disk->queue->sysfs_lock);
 
 int should_fail_bio(struct bio *bio);
 #ifdef CONFIG_FAIL_MAKE_REQUEST

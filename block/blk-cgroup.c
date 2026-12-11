@@ -58,7 +58,7 @@ atomic_t blkcg_nr_congested __read_mostly = ATOMIC_INIT(0);
 
 static struct blkcg_policy *blkcg_policy[BLKCG_MAX_POLS];
 
-static LIST_HEAD(all_blkcgs);		/* protected by blkcg_pol_mutex */
+static LIST_HEAD_GUARDED(all_blkcgs, blkcg_pol_mutex);
 
 bool blkcg_debug_stats = false;
 
@@ -391,15 +391,17 @@ out_free_blkg:
  * necessary using %GFP_NOWAIT.  @new_blkg is always consumed on return.
  */
 static struct blkcg_gq *blkg_create(struct blkcg *blkcg, struct gendisk *disk,
+				    struct request_queue *q,
 				    struct blkcg_gq *new_blkg)
+	__must_hold(&q->queue_lock)
 {
 	struct blkcg_gq *blkg;
 	int i, ret;
 
-	lockdep_assert_held(&disk->queue->queue_lock);
+	lockdep_assert_held(&q->queue_lock);
 
 	/* request_queue is dying, do not create/recreate a blkg */
-	if (blk_queue_dying(disk->queue)) {
+	if (blk_queue_dying(q)) {
 		ret = -ENODEV;
 		goto err_free_blkg;
 	}
@@ -416,7 +418,7 @@ static struct blkcg_gq *blkg_create(struct blkcg *blkcg, struct gendisk *disk,
 
 	/* link parent */
 	if (blkcg_parent(blkcg)) {
-		blkg->parent = blkg_lookup(blkcg_parent(blkcg), disk->queue);
+		blkg->parent = blkg_lookup(blkcg_parent(blkcg), q);
 		if (WARN_ON_ONCE(!blkg->parent)) {
 			ret = -ENODEV;
 			goto err_free_blkg;
@@ -434,10 +436,10 @@ static struct blkcg_gq *blkg_create(struct blkcg *blkcg, struct gendisk *disk,
 
 	/* insert */
 	spin_lock(&blkcg->lock);
-	ret = radix_tree_insert(&blkcg->blkg_tree, disk->queue->id, blkg);
+	ret = radix_tree_insert(&blkcg->blkg_tree, q->id, blkg);
 	if (likely(!ret)) {
 		hlist_add_head_rcu(&blkg->blkcg_node, &blkcg->blkg_list);
-		list_add(&blkg->q_node, &disk->queue->blkg_list);
+		list_add(&blkg->q_node, &q->blkg_list);
 
 		for (i = 0; i < BLKCG_MAX_POLS; i++) {
 			struct blkcg_policy *pol = blkcg_policy[i];
@@ -469,19 +471,20 @@ err_free_blkg:
  * blkg_lookup_create - lookup blkg, try to create one if not there
  * @blkcg: blkcg of interest
  * @disk: gendisk of interest
+ * @q: request queue associated with @disk
  *
  * Lookup blkg for the @blkcg - @disk pair.  If it doesn't exist, try to
  * create one.  blkg creation is performed recursively from blkcg_root such
  * that all non-root blkg's have access to the parent blkg.  This function
- * should be called under RCU read lock and takes @disk->queue->queue_lock.
+ * must be called with @q->queue_lock held.
  *
  * Returns the blkg or the closest blkg if blkg_create() fails as it walks
  * down from root.
  */
 static struct blkcg_gq *blkg_lookup_create(struct blkcg *blkcg,
-		struct gendisk *disk)
+		struct gendisk *disk, struct request_queue *q)
+	__must_hold(&q->queue_lock)
 {
-	struct request_queue *q = disk->queue;
 	struct blkcg_gq *blkg;
 
 	rcu_read_lock();
@@ -516,7 +519,7 @@ static struct blkcg_gq *blkg_lookup_create(struct blkcg *blkcg,
 			parent = blkcg_parent(parent);
 		}
 
-		blkg = blkg_create(pos, disk, NULL);
+		blkg = blkg_create(pos, disk, q, NULL);
 		if (IS_ERR(blkg)) {
 			blkg = ret_blkg;
 			break;
@@ -915,7 +918,7 @@ int blkg_conf_prep(struct blkcg *blkcg, const struct blkcg_policy *pol,
 		if (blkg) {
 			blkg_free(new_blkg);
 		} else {
-			blkg = blkg_create(pos, disk, new_blkg);
+			blkg = blkg_create(pos, disk, q, new_blkg);
 			if (IS_ERR(blkg)) {
 				ret = PTR_ERR(blkg);
 				goto fail_preloaded;
@@ -999,6 +1002,7 @@ static void blkg_iostat_sub(struct blkg_iostat *dst, struct blkg_iostat *src)
 
 static void blkcg_iostat_update(struct blkcg_gq *blkg, struct blkg_iostat *cur,
 				struct blkg_iostat *last)
+	__must_hold(&blkg_stat_lock)
 {
 	struct blkg_iostat delta;
 	unsigned long flags;
@@ -1512,7 +1516,7 @@ int blkcg_init_disk(struct gendisk *disk)
 	/* Make sure the root blkg exists. */
 	/* spin_lock_irq can serve as RCU read-side critical section. */
 	spin_lock_irq(&q->queue_lock);
-	blkg = blkg_create(&blkcg_root, disk, new_blkg);
+	blkg = blkg_create(&blkcg_root, disk, q, new_blkg);
 	if (IS_ERR(blkg))
 		goto err_unlock;
 	q->root_blkg = blkg;
@@ -1569,6 +1573,7 @@ EXPORT_SYMBOL_GPL(io_cgrp_subsys);
  */
 static void blkcg_policy_teardown_pds(struct request_queue *q,
 				      const struct blkcg_policy *pol)
+	__must_hold(&q->queue_lock)
 {
 	struct blkcg_gq *blkg;
 
@@ -1746,6 +1751,7 @@ void blkcg_deactivate_policy(struct gendisk *disk,
 EXPORT_SYMBOL_GPL(blkcg_deactivate_policy);
 
 static void blkcg_free_all_cpd(struct blkcg_policy *pol)
+	__must_hold(&blkcg_pol_mutex)
 {
 	struct blkcg *blkcg;
 
@@ -2130,7 +2136,7 @@ static inline struct blkcg_gq *blkg_tryget_closest(struct bio *bio,
 	 * time, hold lock to create new blkg.
 	 */
 	spin_lock_irqsave(&q->queue_lock, flags);
-	blkg = blkg_lookup_create(blkcg, bio->bi_bdev->bd_disk);
+	blkg = blkg_lookup_create(blkcg, bio->bi_bdev->bd_disk, q);
 	if (blkg)
 		blkg = blkg_lookup_tryget(blkg);
 	spin_unlock_irqrestore(&q->queue_lock, flags);

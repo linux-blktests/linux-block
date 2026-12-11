@@ -109,16 +109,16 @@ struct child_latency_info {
 	spinlock_t lock;
 
 	/* Last time we adjusted the scale of everybody. */
-	u64 last_scale_event;
+	u64 last_scale_event __guarded_by(&lock);
 
 	/* The latency that we missed. */
-	u64 scale_lat;
+	u64 scale_lat __guarded_by(&lock);
 
 	/* Total io's from all of our children for the last summation. */
-	u64 nr_samples;
+	u64 nr_samples __guarded_by(&lock);
 
 	/* The guy who actually changed the latency numbers. */
-	struct iolatency_grp *scale_grp;
+	struct iolatency_grp *scale_grp __guarded_by(&lock);
 
 	/* Cookie to tell if we need to scale up or down. */
 	atomic_t scale_cookie;
@@ -329,6 +329,7 @@ static inline unsigned long scale_amount(unsigned long qd, bool up)
 static void scale_cookie_change(struct blk_iolatency *blkiolat,
 				struct child_latency_info *lat_info,
 				bool up)
+	__must_hold(&lat_info->lock)
 {
 	unsigned long qd = blkiolat->rqos.disk->queue->nr_requests;
 	unsigned long scale = scale_amount(qd, up);
@@ -411,7 +412,11 @@ static void check_scale_change(struct iolatency_grp *iolat)
 
 	lat_info = &parent->child_lat;
 	cur_cookie = atomic_read(&lat_info->scale_cookie);
-	scale_lat = READ_ONCE(lat_info->scale_lat);
+	/*
+	 * Lockless read. All writers use WRITE_ONCE(), see also
+	 * iolatency_check_latencies() and iolatency_clear_scaling().
+	 */
+	scale_lat = context_unsafe(READ_ONCE(lat_info->scale_lat));
 
 	if (cur_cookie < our_cookie)
 		direction = -1;
@@ -437,7 +442,8 @@ static void check_scale_change(struct iolatency_grp *iolat)
 		 * or less of the IO's for the last summation just skip this
 		 * scale down event.
 		 */
-		samples_thresh = lat_info->nr_samples * 5;
+		/* Lockless hint read; stale values are fine. */
+		samples_thresh = data_race(READ_ONCE(lat_info->nr_samples)) * 5;
 		samples_thresh = max(1ULL, div64_u64(samples_thresh, 100));
 		if (iolat->nr_samples <= samples_thresh)
 			return;
@@ -821,7 +827,7 @@ static void iolatency_clear_scaling(struct blkcg_gq *blkg)
 		atomic_set(&lat_info->scale_cookie, DEFAULT_SCALE_COOKIE);
 		lat_info->last_scale_event = 0;
 		lat_info->scale_grp = NULL;
-		lat_info->scale_lat = 0;
+		WRITE_ONCE(lat_info->scale_lat, 0);
 		spin_unlock(&lat_info->lock);
 	}
 }
