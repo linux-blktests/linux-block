@@ -138,15 +138,8 @@ static int xen_blkif_alloc_rings(struct xen_blkif *blkif,
 	if (!rings)
 		return -ENOMEM;
 
-	write_lock(&blkif->rings_lock);
-
-	blkif->rings = rings;
-	blkif->nr_rings = nr_rings;
-
-	write_unlock(&blkif->rings_lock);
-
-	for (r = 0; r < blkif->nr_rings; r++) {
-		struct xen_blkif_ring *ring = &blkif->rings[r];
+	for (r = 0; r < nr_rings; r++) {
+		struct xen_blkif_ring *ring = &rings[r];
 
 		spin_lock_init(&ring->blk_ring_lock);
 		init_waitqueue_head(&ring->wq);
@@ -162,6 +155,18 @@ static int xen_blkif_alloc_rings(struct xen_blkif *blkif,
 		ring->st_print = jiffies;
 		ring->active = true;
 	}
+
+	/*
+	 * Publish the rings only once they are fully initialised:
+	 * reclaim_memory() and xen_vbd_size_poll() may look at them under
+	 * the read lock at any time.
+	 */
+	write_lock(&blkif->rings_lock);
+
+	blkif->rings = rings;
+	blkif->nr_rings = nr_rings;
+
+	write_unlock(&blkif->rings_lock);
 
 	return 0;
 }
@@ -185,6 +190,7 @@ static struct xen_blkif *xen_blkif_alloc(domid_t domid)
 	atomic_set(&blkif->refcnt, 1);
 	init_completion(&blkif->drain_complete);
 	rwlock_init(&blkif->rings_lock);
+	INIT_LIST_HEAD(&blkif->vbd.size_poll_node);
 
 	/*
 	 * Because freeing back to the cache may be deferred, it is not
@@ -494,8 +500,78 @@ static void xenvbd_sysfs_delif(struct xenbus_device *dev)
 	device_remove_file(&dev->dev, &dev_attr_physical_device);
 }
 
+/*
+ * Online resize of the backing device is detected by polling its size.  Do
+ * that for all VBDs from one delayed work instead of waking every ring
+ * thread periodically, so that idle ring threads can sleep.  The interval is
+ * kept at 100 ms because toolstacks rely on a resize being noticed promptly
+ * without guest I/O (e.g. Qubes OS resizes the LV, then asks the guest to
+ * grow its filesystem).
+ */
+#define XEN_VBD_SIZE_POLL_MS 100
+static LIST_HEAD(xen_vbd_size_poll_list);
+static DEFINE_MUTEX(xen_vbd_size_poll_lock);
+static void xen_vbd_size_poll(struct work_struct *work);
+static DECLARE_DELAYED_WORK(xen_vbd_size_poll_work, xen_vbd_size_poll);
+
+/* Make every ring thread of a VBD run its housekeeping once. */
+static void xen_blkif_kick_rings(struct xen_blkif *blkif)
+{
+	unsigned int i;
+
+	read_lock(&blkif->rings_lock);
+	for (i = 0; i < blkif->nr_rings; i++)
+		xen_blkif_ring_kick(&blkif->rings[i]);
+	read_unlock(&blkif->rings_lock);
+}
+
+/* Called when a housekeeping module parameter changes. */
+void xen_blkif_kick_all(void)
+{
+	struct xen_vbd *vbd;
+
+	mutex_lock(&xen_vbd_size_poll_lock);
+	list_for_each_entry(vbd, &xen_vbd_size_poll_list, size_poll_node)
+		xen_blkif_kick_rings(container_of(vbd, struct xen_blkif, vbd));
+	mutex_unlock(&xen_vbd_size_poll_lock);
+}
+
+static void xen_vbd_size_poll(struct work_struct *work)
+{
+	struct xen_vbd *vbd;
+
+	mutex_lock(&xen_vbd_size_poll_lock);
+	list_for_each_entry(vbd, &xen_vbd_size_poll_list, size_poll_node) {
+		if (READ_ONCE(vbd->size) == vbd_sz(vbd))
+			continue;
+		/*
+		 * The ring threads do the resize, see xen_blkif_schedule().
+		 * Kick all of them, as each used to check the size.
+		 */
+		xen_blkif_kick_rings(container_of(vbd, struct xen_blkif, vbd));
+	}
+	if (!list_empty(&xen_vbd_size_poll_list))
+		queue_delayed_work(system_power_efficient_wq,
+				   &xen_vbd_size_poll_work,
+				   msecs_to_jiffies(XEN_VBD_SIZE_POLL_MS));
+	mutex_unlock(&xen_vbd_size_poll_lock);
+}
+
+static void xen_vbd_size_poll_add(struct xen_vbd *vbd)
+{
+	mutex_lock(&xen_vbd_size_poll_lock);
+	list_add(&vbd->size_poll_node, &xen_vbd_size_poll_list);
+	queue_delayed_work(system_power_efficient_wq, &xen_vbd_size_poll_work,
+			   msecs_to_jiffies(XEN_VBD_SIZE_POLL_MS));
+	mutex_unlock(&xen_vbd_size_poll_lock);
+}
+
 static void xen_vbd_free(struct xen_vbd *vbd)
 {
+	mutex_lock(&xen_vbd_size_poll_lock);
+	list_del_init(&vbd->size_poll_node);
+	mutex_unlock(&xen_vbd_size_poll_lock);
+
 	if (vbd->bdev_file)
 		fput(vbd->bdev_file);
 	vbd->bdev_file = NULL;
@@ -542,6 +618,8 @@ static int xen_vbd_create(struct xen_blkif *blkif, blkif_vdev_t handle,
 		vbd->flush_support = true;
 	if (bdev_max_secure_erase_sectors(file_bdev(bdev_file)))
 		vbd->discard_secure = true;
+
+	xen_vbd_size_poll_add(vbd);
 
 	pr_debug("Successful creation of handle=%04x (dom=%u)\n",
 		handle, blkif->domid);
@@ -891,11 +969,25 @@ MODULE_PARM_DESC(buffer_squeeze_duration_ms,
 static void reclaim_memory(struct xenbus_device *dev)
 {
 	struct backend_info *be = dev_get_drvdata(&dev->dev);
+	struct xen_blkif *blkif;
+	unsigned int i;
 
-	if (!be)
+	/* Probe and remove hold reclaim_sem; checking blkif is defensive. */
+	if (!be || !be->blkif)
 		return;
-	be->blkif->buffer_squeeze_end = jiffies +
-		msecs_to_jiffies(buffer_squeeze_duration_ms);
+	blkif = be->blkif;
+	WRITE_ONCE(blkif->buffer_squeeze_end,
+		   jiffies + msecs_to_jiffies(buffer_squeeze_duration_ms));
+
+	/* Idle ring threads do not wake up by themselves to see the above. */
+	read_lock(&blkif->rings_lock);
+	for (i = 0; i < blkif->nr_rings; i++) {
+		struct xen_blkif_ring *ring = &blkif->rings[i];
+
+		if (READ_ONCE(ring->free_pages.num_pages))
+			xen_blkif_ring_kick(ring);
+	}
+	read_unlock(&blkif->rings_lock);
 }
 
 /* ** Connection ** */
@@ -1200,4 +1292,5 @@ int xen_blkif_xenbus_init(void)
 void xen_blkif_xenbus_fini(void)
 {
 	xenbus_unregister_driver(&xen_blkbk_driver);
+	cancel_delayed_work_sync(&xen_vbd_size_poll_work);
 }
