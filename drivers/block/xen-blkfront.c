@@ -2357,6 +2357,12 @@ static void blkfront_connect(struct blkfront_info *info)
 		 */
 		blkif_recover(info);
 		return;
+	case BLKIF_STATE_ERROR:
+		/*
+		 * The device was disabled after a bogus response and stays
+		 * that way: the setup below must not run a second time.
+		 */
+		return;
 
 	default:
 		break;
