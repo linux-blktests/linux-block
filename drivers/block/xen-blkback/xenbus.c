@@ -160,7 +160,6 @@ static int xen_blkif_alloc_rings(struct xen_blkif *blkif,
 		init_waitqueue_head(&ring->shutdown_wq);
 		ring->blkif = blkif;
 		ring->st_print = jiffies;
-		ring->active = true;
 	}
 
 	return 0;
@@ -1056,6 +1055,7 @@ static int read_per_ring_refs(struct xen_blkif_ring *ring, const char *dir)
 		goto fail;
 	}
 
+	ring->active = true;
 	return 0;
 
 fail:
