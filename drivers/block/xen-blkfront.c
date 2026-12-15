@@ -1782,6 +1782,14 @@ static int talk_to_blkback(struct xenbus_device *dev,
 	if (!info)
 		return -ENODEV;
 
+	/*
+	 * A device that was closed keeps its rings until it is removed, and
+	 * the backend can switch to Connected again at any time. Such a
+	 * device is not set up a second time.
+	 */
+	if (info->nr_rings)
+		return -EBUSY;
+
 	/* Check if backend is trusted. */
 	info->bounce = !xen_blkif_trusted ||
 		       !xenbus_read_unsigned(dev->nodename, "trusted", 1);
@@ -2348,6 +2356,12 @@ static void blkfront_connect(struct blkfront_info *info)
 		 * supports indirect descriptors, and how many.
 		 */
 		blkif_recover(info);
+		return;
+	case BLKIF_STATE_ERROR:
+		/*
+		 * The device was disabled after a bogus response and stays
+		 * that way: the setup below must not run a second time.
+		 */
 		return;
 
 	default:
