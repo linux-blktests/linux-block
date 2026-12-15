@@ -53,6 +53,40 @@
 #include "common.h"
 
 /*
+ * Idle ring threads do not wake up periodically, so tell them when one of the
+ * housekeeping parameters below changes, to keep it effective at once.
+ */
+static int xen_blkif_set_int_param(const char *val,
+				   const struct kernel_param *kp)
+{
+	int ret = param_set_int(val, kp);
+
+	if (!ret)
+		xen_blkif_kick_all();
+	return ret;
+}
+
+static const struct kernel_param_ops xen_blkif_int_param_ops = {
+	.set = xen_blkif_set_int_param,
+	.get = param_get_int,
+};
+
+static int xen_blkif_set_uint_param(const char *val,
+				    const struct kernel_param *kp)
+{
+	int ret = param_set_uint(val, kp);
+
+	if (!ret)
+		xen_blkif_kick_all();
+	return ret;
+}
+
+static const struct kernel_param_ops xen_blkif_uint_param_ops = {
+	.set = xen_blkif_set_uint_param,
+	.get = param_get_uint,
+};
+
+/*
  * Maximum number of unused free pages to keep in the internal buffer.
  * Setting this to a value too low will reduce memory used in each backend,
  * but can have a performance penalty.
@@ -63,7 +97,9 @@
  */
 
 static int max_buffer_pages = 1024;
-module_param_named(max_buffer_pages, max_buffer_pages, int, 0644);
+module_param_cb(max_buffer_pages, &xen_blkif_int_param_ops, &max_buffer_pages,
+		0644);
+__MODULE_PARM_TYPE(max_buffer_pages, "int");
 MODULE_PARM_DESC(max_buffer_pages,
 "Maximum number of free pages to keep in each block backend buffer");
 
@@ -79,7 +115,9 @@ MODULE_PARM_DESC(max_buffer_pages,
  */
 
 static int max_pgrants = 1056;
-module_param_named(max_persistent_grants, max_pgrants, int, 0644);
+module_param_cb(max_persistent_grants, &xen_blkif_int_param_ops, &max_pgrants,
+		0644);
+__MODULE_PARM_TYPE(max_persistent_grants, "int");
 MODULE_PARM_DESC(max_persistent_grants,
                  "Maximum number of grants to map persistently");
 
@@ -89,8 +127,9 @@ MODULE_PARM_DESC(max_persistent_grants,
  */
 
 static unsigned int pgrant_timeout = 60;
-module_param_named(persistent_grant_unused_seconds, pgrant_timeout,
-		   uint, 0644);
+module_param_cb(persistent_grant_unused_seconds, &xen_blkif_uint_param_ops,
+		&pgrant_timeout, 0644);
+__MODULE_PARM_TYPE(persistent_grant_unused_seconds, "uint");
 MODULE_PARM_DESC(persistent_grant_unused_seconds,
 		 "Time in seconds an unused persistent grant is allowed to "
 		 "remain allocated. Default is 60, 0 means unlimited.");
@@ -128,14 +167,25 @@ MODULE_PARM_DESC(max_ring_page_order, "Maximum order of pages to be used for the
 
 /* Run-time switchable: /sys/module/blkback/parameters/ */
 static unsigned int log_stats;
-module_param(log_stats, int, 0644);
+module_param_cb(log_stats, &xen_blkif_int_param_ops, &log_stats, 0644);
+__MODULE_PARM_TYPE(log_stats, "int");
 
 #define BLKBACK_INVALID_HANDLE (~0)
+
+/*
+ * persistent_grant_unused_seconds in jiffies: secs_to_jiffies() without the
+ * overflow of a 32-bit multiplication, clamped like msecs_to_jiffies().
+ */
+static unsigned long pgrant_timeout_jiffies(void)
+{
+	return min_t(u64, (u64)READ_ONCE(pgrant_timeout) * HZ,
+		     MAX_JIFFY_OFFSET);
+}
 
 static inline bool persistent_gnt_timeout(struct persistent_gnt *persistent_gnt)
 {
 	return pgrant_timeout && (jiffies - persistent_gnt->last_used >=
-			HZ * pgrant_timeout);
+			pgrant_timeout_jiffies());
 }
 
 #define vaddr(page) ((unsigned long)pfn_to_kaddr(page_to_pfn(page)))
@@ -334,8 +384,11 @@ static void purge_persistent_gnt(struct xen_blkif_ring *ring)
 	struct persistent_gnt *persistent_gnt;
 	struct rb_node *n;
 	unsigned int num_clean, total;
-	bool scan_used = false;
+	bool scan_used = false, in_use = false;
+	unsigned long oldest = jiffies;
 	struct rb_root *root;
+
+	ring->pgnt_expires_valid = false;
 
 	if (work_busy(&ring->persistent_purge_work)) {
 		pr_alert_ratelimited("Scheduled work from previous purge is still busy, cannot purge list\n");
@@ -372,10 +425,15 @@ purge_list:
 		BUG_ON(persistent_gnt->handle ==
 			BLKBACK_INVALID_HANDLE);
 
-		if (persistent_gnt->active)
+		if (persistent_gnt->active) {
+			in_use = true;
 			continue;
-		if (!scan_used && !persistent_gnt_timeout(persistent_gnt))
+		}
+		if (!scan_used && !persistent_gnt_timeout(persistent_gnt)) {
+			if (time_before(persistent_gnt->last_used, oldest))
+				oldest = persistent_gnt->last_used;
 			continue;
+		}
 		if (scan_used && total >= num_clean)
 			continue;
 
@@ -393,6 +451,12 @@ purge_list:
 		pr_debug("Still missing %u purged frames\n", num_clean - total);
 		scan_used = true;
 		goto purge_list;
+	}
+
+	/* All remaining grants are unused and none has expired yet. */
+	if (!in_use && !scan_used && pgrant_timeout) {
+		ring->pgnt_expires = oldest + pgrant_timeout_jiffies();
+		ring->pgnt_expires_valid = true;
 	}
 
 	if (total) {
@@ -483,7 +547,7 @@ static void xen_vbd_resize(struct xen_blkif *blkif)
 	pr_info("VBD Resize: Domid: %d, Device: (%d, %d)\n",
 		blkif->domid, MAJOR(vbd->pdevice), MINOR(vbd->pdevice));
 	pr_info("VBD Resize: new size %llu\n", new_size);
-	vbd->size = new_size;
+	WRITE_ONCE(vbd->size, new_size);
 again:
 	err = xenbus_transaction_start(&xbt);
 	if (err) {
@@ -533,6 +597,74 @@ irqreturn_t xen_blkif_be_int(int irq, void *dev_id)
 }
 
 /*
+ * Make the ring thread run its housekeeping (resize check, persistent grant
+ * purge, free page pool shrinking) once, even if it is idle.
+ */
+void xen_blkif_ring_kick(struct xen_blkif_ring *ring)
+{
+	smp_mb(); /* store the reason for the kick *before* the flag */
+	WRITE_ONCE(ring->kicked, true);
+	wake_up(&ring->wq);
+}
+
+/*
+ * How long the ring thread may wait for a request.  While requests are in
+ * flight or there is still something to purge or shrink, do the housekeeping
+ * every LRU_INTERVAL.  Otherwise sleep until the oldest unused persistent
+ * grant expires, or for as long as possible: the frontend, reclaim_memory(),
+ * module parameter changes and the size poll in xenbus.c wake the thread when
+ * there is work.
+ */
+static unsigned long xen_blkif_sleep_time(struct xen_blkif_ring *ring)
+{
+	struct xen_blkif *blkif = ring->blkif;
+	unsigned long lru = msecs_to_jiffies(LRU_INTERVAL);
+	unsigned long now = jiffies;	/* read jiffies once */
+	unsigned long target, left;
+
+	/* Pairs with atomic_dec_and_test() in the I/O completion path. */
+	if (atomic_read_acquire(&ring->inflight) ||
+	    work_busy(&ring->persistent_purge_work) ||
+	    READ_ONCE(ring->free_pages.num_pages) > max_buffer_pages ||
+	    time_before(now, READ_ONCE(blkif->buffer_squeeze_end)) ||
+	    blkif->vbd.overflow_max_grants ||
+	    ring->persistent_gnt_c > max_pgrants || log_stats)
+		return lru;
+
+	/*
+	 * Nothing can expire.  Not MAX_SCHEDULE_TIMEOUT: on 32-bit, next_lru
+	 * must not fall more than LONG_MAX jiffies behind, or time_after_eq()
+	 * would hold off the purge for as long again.
+	 */
+	if (!ring->persistent_gnt_c || !pgrant_timeout)
+		return MAX_JIFFY_OFFSET;
+
+	if (!ring->pgnt_expires_valid)
+		return lru;
+
+	/*
+	 * Wake up when the oldest unused grant has expired, but not before the
+	 * next purge is allowed (at most one purge per LRU_INTERVAL, as before).
+	 */
+	target = ring->pgnt_expires;
+	if (time_before(target, ring->next_lru))
+		target = ring->next_lru;
+	if (!time_before(now, target))
+		return lru;
+
+	/*
+	 * Timer wheel timeouts never expire early, but long ones expire up to
+	 * 1/8 late (see the granularity table in kernel/time/timer.c).  Sleep
+	 * at most 7/8 of the remaining time and look again, so that unused
+	 * grants are unmapped within one LRU_INTERVAL of their expiry, as with
+	 * the periodic scan this replaces: a few wakeups per expiry instead of
+	 * one every LRU_INTERVAL.
+	 */
+	left = target - now;	/* >= 1 */
+	return left - left / 8;
+}
+
+/*
  * SCHEDULER FUNCTIONS
  */
 
@@ -565,17 +697,27 @@ int xen_blkif_schedule(void *arg)
 	while (!kthread_should_stop()) {
 		if (try_to_freeze())
 			continue;
-		if (unlikely(vbd->size != vbd_sz(vbd)))
+		if (unlikely(READ_ONCE(vbd->size) != vbd_sz(vbd)))
 			xen_vbd_resize(blkif);
 
-		timeout = msecs_to_jiffies(LRU_INTERVAL);
+		timeout = xen_blkif_sleep_time(ring);
 
-		timeout = wait_event_interruptible_timeout(
+		/* Freezable: the timeout may be very long. */
+		timeout = wait_event_freezable_timeout(
 			ring->wq,
-			ring->waiting_reqs || kthread_should_stop(),
+			ring->waiting_reqs || READ_ONCE(ring->kicked) ||
+			kthread_should_stop(),
 			timeout);
 		if (timeout == 0)
 			goto purge_gnt_list;
+		if (READ_ONCE(ring->kicked)) {
+			WRITE_ONCE(ring->kicked, false);
+			smp_mb(); /* clear flag *before* reading what it signals */
+			/* Parameters may have changed: rescan the grants. */
+			ring->pgnt_expires_valid = false;
+			if (!ring->waiting_reqs)
+				goto purge_gnt_list;
+		}
 		timeout = wait_event_interruptible_timeout(
 			ring->pending_free_wq,
 			!list_empty(&ring->pending_free) ||
@@ -593,8 +735,8 @@ int xen_blkif_schedule(void *arg)
 		if (ret > 0)
 			ring->waiting_reqs = 1;
 		if (ret == -EACCES)
-			wait_event_interruptible(ring->shutdown_wq,
-						 kthread_should_stop());
+			wait_event_freezable(ring->shutdown_wq,
+					     kthread_should_stop());
 
 		if (do_eoi && !ring->waiting_reqs) {
 			xen_irq_lateeoi(ring->irq, eoi_flags);
@@ -603,13 +745,13 @@ int xen_blkif_schedule(void *arg)
 
 purge_gnt_list:
 		if (blkif->vbd.feature_gnt_persistent &&
-		    time_after(jiffies, ring->next_lru)) {
+		    time_after_eq(jiffies, ring->next_lru)) {
 			purge_persistent_gnt(ring);
 			ring->next_lru = jiffies + msecs_to_jiffies(LRU_INTERVAL);
 		}
 
 		/* Shrink the free pages pool if it is too large. */
-		if (time_before(jiffies, blkif->buffer_squeeze_end))
+		if (time_before(jiffies, READ_ONCE(blkif->buffer_squeeze_end)))
 			gnttab_page_cache_shrink(&ring->free_pages, 0);
 		else
 			gnttab_page_cache_shrink(&ring->free_pages,

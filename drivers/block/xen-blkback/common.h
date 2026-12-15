@@ -224,6 +224,8 @@ struct xen_vbd {
 	struct file		*bdev_file;
 	/* Cached size parameter. */
 	sector_t		size;
+	/* Entry in the list of VBDs whose size is polled. */
+	struct list_head	size_poll_node;
 	unsigned int		flush_support:1;
 	unsigned int		discard_secure:1;
 	/* Connect-time cached feature_persistent parameter value */
@@ -263,6 +265,8 @@ struct xen_blkif_ring {
 	/* One thread per blkif ring. */
 	struct task_struct	*xenblkd;
 	unsigned int		waiting_reqs;
+	/* Set by xen_blkif_ring_kick() to make an idle thread loop once. */
+	bool			kicked;
 
 	/* List of all 'pending_req' available */
 	struct list_head	pending_free;
@@ -275,6 +279,9 @@ struct xen_blkif_ring {
 	unsigned int		persistent_gnt_c;
 	atomic_t		persistent_gnt_in_use;
 	unsigned long           next_lru;
+	/* When the oldest unused persistent grant expires, if valid. */
+	unsigned long		pgnt_expires;
+	bool			pgnt_expires_valid;
 
 	/* Statistics. */
 	unsigned long		st_print;
@@ -386,6 +393,8 @@ void xen_blkif_xenbus_fini(void);
 
 irqreturn_t xen_blkif_be_int(int irq, void *dev_id);
 int xen_blkif_schedule(void *arg);
+void xen_blkif_ring_kick(struct xen_blkif_ring *ring);
+void xen_blkif_kick_all(void);
 void xen_blkbk_free_caches(struct xen_blkif_ring *ring);
 
 int xen_blkbk_flush_diskcache(struct xenbus_transaction xbt,
